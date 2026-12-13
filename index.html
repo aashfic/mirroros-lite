@@ -40,6 +40,7 @@ input[type=range]{width:110px;accent-color:var(--c)}
     <button id="tFace" class="on">Face dots</button>
     <button id="tDraw">Draw</button>
     <button id="tCam">Camera</button>
+    <button id="tTrack">Tracker: Auto</button>
   </div>
   <label class="t">Spin <input type="range" id="spin" min="0" max="2" step="0.05" value="0.35"></label>
   <label class="t">Particles <select id="count"><option value="3000">Low</option><option value="7000" selected>Medium</option><option value="14000">High</option></select></label>
@@ -67,7 +68,7 @@ const SHAPES = ['Orb', 'Heart', 'Ring', 'Galaxy', 'Helix', 'Saturn', 'Cube'];
 const COLORS = ['#2fd0ff', '#ff3d7f', '#ffe14a', '#7dff6a', '#b06bff', '#ff8a2a', '#ffffff', 'rainbow'];
 
 // ------------------------------------------------------------------ settings (this browser only)
-const S = Object.assign({ shape: 'Orb', color: '#2fd0ff', hands: true, face: true, draw: false, cam: false, spin: 0.35, count: 7000 },
+const S = Object.assign({ shape: 'Orb', color: '#2fd0ff', hands: true, face: true, draw: false, cam: false, tracker: 'auto', spin: 0.35, count: 7000 },
   (() => { try { return JSON.parse(localStorage.getItem('mirroros.lite')) || {}; } catch { return {}; } })());
 const save = () => { try { localStorage.setItem('mirroros.lite', JSON.stringify(S)); } catch { /* private mode */ } };
 
@@ -93,7 +94,13 @@ $('#burst').onclick = () => burst();
 $('#full').onclick = () => { (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {}); };
 $('#exit').hidden = !FROM_MIRROR; $('#exit').onclick = () => leave();
 const leave = () => { location.href = '../index.html?autostart=1'; };
-paintUI(); wake();
+$('#tTrack').onclick = () => {   // Auto (re-test) → Background → On page → Auto …
+  S.tracker = { auto: 'bg', bg: 'page', page: 'auto' }[S.tracker] || 'auto'; save();
+  if (S.tracker === 'auto') { try { localStorage.removeItem(BENCH_KEY); } catch { /* ignore */ } }
+  location.reload();
+};
+const paintTrack = () => { $('#tTrack').textContent = 'Tracker: ' + ({ auto: 'Auto', bg: 'Background', page: 'On page' }[S.tracker] || 'Auto'); };
+paintUI(); paintTrack(); wake();
 
 // ------------------------------------------------------------------ WebGL2
 const cv = $('#gl'), gl = cv.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
@@ -170,18 +177,23 @@ const hex = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16 & 255)
 const hsl = (h, l = 0.6) => { const f = (k) => { const t = (k + h * 12) % 12; return l - 0.5 * Math.min(l, 1 - l) * Math.max(-1, Math.min(t - 3, 9 - t, 1)) * 2; }; return [f(0), f(8), f(4)]; };
 
 // ------------------------------------------------------------------ tracking
-// The tracker runs in a background thread (Web Worker) so drawing never waits for it: the picture stays at the
-// screen's full frame rate (60 fps) even when the tracker itself only manages 20–30 updates a second, and the
-// dots glide between updates. If the browser can't run it in the background, it runs on the page as before.
-const video = $('#cam'); let rec = null, face = null, hands = [], faceLm = null, trackMs = 0, lastVid = -1, frameN = 0;
-let mode = '', whyNot = '', worker = null, busy = false, tCount = 0, tRate = 0, tStamp = 0;
+// Two ways to run the tracker:
+//  • background (Web Worker): drawing never waits for it, so the picture stays at the screen's full frame rate;
+//  • on page: drawing waits for each tracker result, but on some computers the tracker itself is faster this way.
+// "Auto" times both once on this device (about 10 s) and keeps the better one; the Tracker button switches by hand.
+const video = $('#cam'); let hands = [], faceLm = null, trackMs = 0, hMs = 0, fMs = 0, lastVid = -1, frameN = 0;
+let mode = '', whyNot = '', active = null, tCount = 0, tRate = 0, tStamp = 0, benchNote = '';
 async function load(url) { const r = await fetch(url); if (!r.ok) throw new Error(r.status); return new Uint8Array(await r.arrayBuffer()); }
 async function firstOk(urls) { for (const u of urls) { try { return await load(u); } catch { /* next */ } } throw new Error('model download failed'); }
 const useLocal = () => !(location.protocol === 'https:' && !location.hostname.includes('appassets'));   // github.io etc. → CDN
 const abs = (u) => new URL(u, location.href).href;
+const GEST = { Closed_Fist: 'fist', Victory: 'peace', Thumb_Up: 'thumb', Pointing_Up: 'point', ILoveYou: 'love', Open_Palm: 'open' };
+const held = {}; let gestCool = 0;
+const BENCH_KEY = 'mirroros.lite.tracker';
+const bench = (() => { try { return JSON.parse(localStorage.getItem(BENCH_KEY)) || null; } catch { return null; } })();
 const WORKER_SRC = `
 let rec = null, face = null, n = 0;
-const GEST = { Closed_Fist: 'fist', Victory: 'peace', Thumb_Up: 'thumb', Pointing_Up: 'point', ILoveYou: 'love', Open_Palm: 'open' };
+const GEST = ${JSON.stringify(GEST)};
 onmessage = async (e) => {
   const m = e.data;
   if (m.init) {
@@ -198,22 +210,31 @@ onmessage = async (e) => {
     } catch (err) { postMessage({ fail: String(err && err.message || err) }); }
     return;
   }
-  const t0 = performance.now(); let hands = [], fl;
+  if (m.close) { try { rec && rec.close(); face && face.close(); } catch (err) { /* ignore */ } close(); return; }
+  const t0 = performance.now(); let hands = [], fl, t1 = t0;
   try {
-    const r = rec.recognizeForVideo(m.bmp, m.t);
+    const r = rec.recognizeForVideo(m.bmp, m.t); t1 = performance.now();
     hands = (r.landmarks || []).map((lm, i) => ({ lm, g: GEST[r.gestures && r.gestures[i] && r.gestures[i][0] && r.gestures[i][0].categoryName] || '' }));
-    if (face && m.face && (n++ & 1) === 0) { const f = face.detectForVideo(m.bmp, m.t); fl = (f.faceLandmarks && f.faceLandmarks[0]) || null; }
+    if (face && m.face && (n++ % m.faceEvery) === 0) { const f = face.detectForVideo(m.bmp, m.t); fl = (f.faceLandmarks && f.faceLandmarks[0]) || null; }
   } catch (err) { /* skip this frame */ }
   m.bmp.close();
-  postMessage({ hands, face: fl, ms: performance.now() - t0 });
+  const t2 = performance.now();
+  postMessage({ hands, face: fl, h: t1 - t0, f: fl === undefined ? -1 : t2 - t1 });
 };`;
-function gotResult(h, t) {
+// face every 2nd tracker frame, every 3rd while hands are up (hands matter more for control)
+const faceEvery = () => (hands.length ? 3 : 2);
+function gotResult(h, fl, hm, fm, t) {
   hands = h; tCount++;
+  if (fl !== undefined) faceLm = fl; if (!S.face) faceLm = null;
+  hMs = hMs * 0.85 + hm * 0.15; if (fm >= 0) fMs = fMs * 0.85 + fm * 0.15;
+  trackMs = hMs + fMs / faceEvery();
+  if (active?.samples) active.samples.push(hm + (fm >= 0 ? fm / faceEvery() : 0));
   for (const k of ['fist', 'peace', 'thumb', 'love']) {   // gestures: hold ~0.3 s to trigger, then a 1 s pause
     if (hands.some((x) => x.g === k)) { held[k] = (held[k] || 0) + 1; if (held[k] === 6 && t > gestCool) { gestCool = t + 1000; act(k); } } else held[k] = 0;
   }
 }
-async function startWorker(g, f) {
+async function makeWorker(g, f) {
+  if (typeof OffscreenCanvas === 'undefined') { whyNot = 'no OffscreenCanvas'; return null; }
   const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
   const w = new Worker(url);   // classic worker: MediaPipe loads its runtime with importScripts()
   const bundles = [[CDN + 'vision_bundle.mjs', CDN + 'wasm']];
@@ -224,33 +245,75 @@ async function startWorker(g, f) {
     w.onerror = (e) => { clearTimeout(to); whyNot = 'worker error: ' + (e.message || '?'); res(null); };
     w.postMessage({ init: 1, bundles, g, f });
   });
-  if (!ok) { w.terminate(); return false; }
-  w.onmessage = (e) => {
-    busy = false; const d = e.data;
-    trackMs = trackMs * 0.9 + d.ms * 0.1;
-    if (d.face !== undefined) faceLm = d.face; if (!S.face) faceLm = null;
-    gotResult(d.hands, performance.now());
+  if (!ok) { w.terminate(); return null; }
+  const T = { kind: 'bg', label: ok.gpu ? 'background · GPU' : 'background · CPU', busy: false, samples: null };
+  w.onmessage = (e) => { T.busy = false; if (active !== T) return; const d = e.data; gotResult(d.hands, d.face, d.h, d.f, performance.now()); };
+  T.run = () => {
+    if (T.busy) return;
+    lastVid = video.currentTime; T.busy = true;
+    createImageBitmap(video).then((bmp) => w.postMessage({ bmp, t: performance.now(), face: S.face, faceEvery: faceEvery() }, [bmp])).catch(() => { T.busy = false; });
   };
-  worker = w; mode = ok.gpu ? 'background · GPU' : 'background · CPU'; return true;
+  T.close = () => w.postMessage({ close: 1 });
+  return T;
+}
+let mpPage = null;
+async function makePage(g, f) {
+  if (!mpPage) {
+    let mp, base;
+    try { if (!useLocal()) throw 0; mp = await import(LOCAL + 'mediapipe/vision_bundle.mjs'); base = LOCAL + 'mediapipe/wasm'; }
+    catch { mp = await import(CDN + 'vision_bundle.mjs'); base = CDN + 'wasm'; }
+    mpPage = { mp, fs: await mp.FilesetResolver.forVisionTasks(base) };
+  }
+  const { mp, fs } = mpPage;
+  const mk = async (Cls, buf, extra, deleg) => Cls.createFromOptions(fs, { baseOptions: { modelAssetBuffer: buf, delegate: deleg }, runningMode: 'VIDEO', ...extra });
+  let gpu = true, rec, face = null;
+  try { rec = await mk(mp.GestureRecognizer, g.slice(), { numHands: 2 }, 'GPU'); } catch { gpu = false; rec = await mk(mp.GestureRecognizer, g.slice(), { numHands: 2 }, 'CPU'); }
+  if (f) face = await mk(mp.FaceLandmarker, f.slice(), { numFaces: 1 }, 'GPU').catch(() => mk(mp.FaceLandmarker, f.slice(), { numFaces: 1 }, 'CPU')).catch(() => null);
+  let n = 0;
+  const T = { kind: 'page', label: gpu ? 'on page · GPU' : 'on page · CPU', samples: null };
+  T.run = (t) => {
+    lastVid = video.currentTime; const t0 = performance.now();
+    const r = rec.recognizeForVideo(video, t), t1 = performance.now();
+    const h = (r.landmarks || []).map((lm, i) => ({ lm, g: GEST[r.gestures?.[i]?.[0]?.categoryName] || '' }));
+    let fl;
+    if (face && S.face && (n++ % faceEvery()) === 0) { const x = face.detectForVideo(video, t); fl = x.faceLandmarks?.[0] || null; }
+    gotResult(h, fl, t1 - t0, fl === undefined ? -1 : performance.now() - t1, t);
+  };
+  T.close = () => { try { rec.close(); face?.close(); } catch { /* ignore */ } };
+  return T;
+}
+const use = (T) => { active = T; mode = T.label; hMs = fMs = 0; };
+const median = (a) => { const b = [...a].sort((x, y) => x - y); return b[Math.floor(b.length / 2)] || 999; };
+async function measure(T, n = 40) {   // ~n tracker results (after a short warm-up) → median ms
+  use(T); T.samples = [];
+  const t0 = performance.now();
+  while (T.samples.length < n + 8 && performance.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 100));
+  const ms = median(T.samples.slice(8)); T.samples = null; return ms;
 }
 async function startTracking() {
   msg('Loading the hand tracker…');
   const g = await firstOk(MODELS.gesture); let f = null;
   try { f = await firstOk(MODELS.face); } catch { f = null; }
-  let inWorker = false;
-  if (!/[?&]worker=0/.test(location.search) && typeof OffscreenCanvas !== 'undefined') { try { inWorker = await startWorker(g, f); } catch { inWorker = false; } }
-  if (!inWorker) {   // fallback: same tracker, on the page
-    let mp, base;
-    try { if (!useLocal()) throw 0; mp = await import(LOCAL + 'mediapipe/vision_bundle.mjs'); base = LOCAL + 'mediapipe/wasm'; }
-    catch { mp = await import(CDN + 'vision_bundle.mjs'); base = CDN + 'wasm'; }
-    const fs = await mp.FilesetResolver.forVisionTasks(base);
-    const mk = async (Cls, buf, extra, deleg) => Cls.createFromOptions(fs, { baseOptions: { modelAssetBuffer: buf, delegate: deleg }, runningMode: 'VIDEO', ...extra });
-    let gpu = true;
-    try { rec = await mk(mp.GestureRecognizer, g, { numHands: 2 }, 'GPU'); } catch { gpu = false; rec = await mk(mp.GestureRecognizer, g, { numHands: 2 }, 'CPU'); }
-    if (f) face = await mk(mp.FaceLandmarker, f, { numFaces: 1 }, 'GPU').catch(() => mk(mp.FaceLandmarker, f, { numFaces: 1 }, 'CPU')).catch(() => null);
-    mode = gpu ? 'on page · GPU' : 'on page · CPU';
-    if (whyNot) console.warn('Lite: background tracker unavailable:', whyNot);
+  const want = /[?&]worker=0/.test(location.search) ? 'page' : (S.tracker || 'auto');
+  if (want === 'page') { use(await makePage(g, f)); }
+  else if (want === 'bg') { const w = await makeWorker(g, f); use(w || await makePage(g, f)); }
+  else if (bench?.pick) {   // auto, already timed on this device
+    const w = bench.pick === 'bg' ? await makeWorker(g, f) : null; use(w || await makePage(g, f));
+    benchNote = `auto: ${bench.pick === 'bg' ? 'background' : 'on page'} (${bench.bg ?? '–'} vs ${bench.page ?? '–'} ms)`;
+  } else {   // auto, first time: time both and keep the faster (background wins ties: it keeps drawing smooth)
+    const w = await makeWorker(g, f);
+    if (!w) { use(await makePage(g, f)); }
+    else {
+      msg('Testing the fastest way to track on this device… (about 10 s) — keep a hand in view');
+      const bgMs = await measure(w);
+      const p = await makePage(g, f); const pageMs = await measure(p);
+      const pick = bgMs <= pageMs * 1.25 ? 'bg' : 'page';
+      try { localStorage.setItem(BENCH_KEY, JSON.stringify({ pick, bg: Math.round(bgMs), page: Math.round(pageMs) })); } catch { /* private mode */ }
+      if (pick === 'bg') { use(w); p.close(); } else { use(p); w.close(); }
+      benchNote = `auto: ${pick === 'bg' ? 'background' : 'on page'} (${Math.round(bgMs)} vs ${Math.round(pageMs)} ms)`;
+    }
   }
+  if (whyNot && active?.kind === 'page' && want !== 'page') console.warn('Lite: background tracker unavailable:', whyNot);
   msg('Show your hands ✋  — fist = fireworks · ✌ = next shape · 👍 = next colour · ☝ = draw', 7000);
 }
 async function startCamera() {
@@ -258,23 +321,9 @@ async function startCamera() {
   const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 } }, audio: false });
   video.srcObject = s; await video.play();
 }
-const GEST = { Closed_Fist: 'fist', Victory: 'peace', Thumb_Up: 'thumb', Pointing_Up: 'point', ILoveYou: 'love', Open_Palm: 'open' };
-const held = {}; let gestCool = 0;
 function track(t) {
-  if (video.readyState < 2 || video.currentTime === lastVid) return;
-  if (worker) {   // hand the newest camera picture to the background tracker (never queue: skip while it's busy)
-    if (busy) return;
-    lastVid = video.currentTime; busy = true;
-    createImageBitmap(video).then((bmp) => worker.postMessage({ bmp, t: performance.now(), face: S.face }, [bmp])).catch(() => { busy = false; });
-    return;
-  }
-  if (!rec) return;
-  lastVid = video.currentTime; const t0 = performance.now();
-  const r = rec.recognizeForVideo(video, t);
-  const h = (r.landmarks || []).map((lm, i) => ({ lm, g: GEST[r.gestures?.[i]?.[0]?.categoryName] || '' }));
-  if (face && S.face && (frameN & 1) === 0) { const f = face.detectForVideo(video, t); faceLm = f.faceLandmarks?.[0] || null; } else if (!S.face) faceLm = null;
-  trackMs = trackMs * 0.9 + (performance.now() - t0) * 0.1;
-  gotResult(h, t);
+  if (!active || video.readyState < 2 || video.currentTime === lastVid) return;
+  active.run(t);
 }
 function act(k) {
   if (k === 'fist') burst();
@@ -370,7 +419,7 @@ function frame(t) {
   const tilt = { Galaxy: 0.75, Saturn: 0.45, Ring: 0.5 }[S.shape] ?? 0.2;
   draw(PART, mul(vp, model(st.x, st.y, 0, st.s, st.ry, tilt, st.rz)), 40 * px * (7000 / N) ** 0.35);
   draw(TRAIL, vp, 30 * px); draw(DOTS, vp, 22 * px);
-  if (frameN % 15 === 0) $('#hud').innerHTML = `<b>${Math.round(fps)}</b> fps screen · <b>${Math.round(tRate)}</b> fps tracking (${trackMs.toFixed(0)} ms${mode ? ', ' + mode : ''}) · ${hands.length} hand${hands.length === 1 ? '' : 's'} · sharpness ${scale.toFixed(2)}×`;
+  if (frameN % 15 === 0) $('#hud').innerHTML = `<b>${Math.round(fps)}</b> fps screen · <b>${Math.round(tRate)}</b> fps tracking (hands ${hMs.toFixed(0)} ms${S.face ? ' · face ' + fMs.toFixed(0) + ' ms' : ''}${mode ? ', ' + mode : ''}) · ${hands.length} hand${hands.length === 1 ? '' : 's'} · sharpness ${scale.toFixed(2)}×${benchNote ? '<br>' + benchNote : ''}`;
   // ---- back to the mirror after 45 s without hands
   if (FROM_MIRROR) { if (hands.length) frame.seen = t; else if (t - (frame.seen || t) > 45000) leave(); frame.seen ||= t; }
 }
@@ -386,7 +435,7 @@ function frame(t) {
   }
   try { await startTracking(); } catch (e) { msg('Could not load the tracker (' + e.message + '). Check the internet connection.'); }
 })();
-window.lite = { S, setShape, burst, get hands() { return hands; }, set hands(v) { hands = v; }, get mode() { return mode; }, get whyNot() { return whyNot; }, get scale() { return scale; } };   // for tests
+window.lite = { S, setShape, burst, get hands() { return hands; }, set hands(v) { hands = v; }, get mode() { return mode; }, get bench() { return benchNote; }, get whyNot() { return whyNot; }, get scale() { return scale; } };   // for tests
 </script>
 </body>
 </html>
